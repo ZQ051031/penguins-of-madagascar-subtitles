@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pony Subtitle Overlay · ep 精确匹配
 // @namespace    local.bilibili.pony-ep-overlay
-// @version      3.1.0
+// @version      3.2.0
 // @description  本地 SRT 整季导入、ep ID 映射、分段校时与中文字幕遮挡；不下载视频、不联网传字幕
 // @author       Tuu0617 (original), local adaptation
 // @license      MIT
@@ -141,21 +141,32 @@
     } catch (error) { if (serial === loadSerial) { resetCues(); report(error); } }
   }
 
-  async function importFiles(files, bindCurrent) {
+  async function importFiles(files, bindCurrent, folder = false) {
+    if (folder) {
+      const manifests = files.filter(f => f.name === '三季映射.json');
+      if (manifests.length !== 1 || manifests[0].webkitRelativePath?.split('/').length !== 2) {
+        throw Error('请选择直接包含「三季映射.json」的整个字幕导入包文件夹，不要选单季或仓库顶层。');
+      }
+      // 文件夹选择器同时返回说明文件等；只读取本次导入的字幕及指定映射。
+      files = files.filter(f => f === manifests[0] || /\.srt$/i.test(f.name));
+    }
     if (!files.length) return;
     const boundEp = currentEp();
     if (files.length > 500 || files.reduce((sum,f)=>sum+f.size, 0) > 64*1024*1024) throw Error('一次最多 500 个文件、64 MB');
-    const texts = new Map(); let manifest;
+    const texts = new Map(); let manifest, hasManifest = false;
     for (const file of files) {
       if (file.size > 10*1024*1024) throw Error(`${file.name} 超过 10 MB`);
       if (/\.json$/i.test(file.name)) {
-        if (manifest) throw Error('一次只能选择一份映射 JSON');
+        if (hasManifest) throw Error('一次只能选择一份映射 JSON');
+        hasManifest = true;
         manifest = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
       } else if (/\.srt$/i.test(file.name)) {
-        if (texts.has(file.name)) throw Error(`同名字幕：${file.name}`);
+        // webkitRelativePath 首段是用户选中的文件夹名，不属于映射路径。
+        const path = (folder ? file.webkitRelativePath.split('/').slice(1).join('/') : file.name).normalize('NFC');
+        if (!path || texts.has(path)) throw Error(`重复或无效的字幕路径：${path}`);
         const content = await file.text();
-        if (!parseSRT(content).length) throw Error(`无法解析 SRT：${file.name}（请使用 UTF-8）`);
-        texts.set(file.name, content);
+        if (!parseSRT(content).length) throw Error(`无法解析 SRT：${path}（请使用 UTF-8）`);
+        texts.set(path, content);
       }
     }
     let mapping = manifest?.episodes;
@@ -163,7 +174,7 @@
       if (!boundEp || texts.size !== 1) throw Error('绑定本集需要一个 SRT 和有效的 ep 链接');
       mapping = {[boundEp]: [{file: [...texts.keys()][0]}]};
     }
-    if (!mapping) {
+    if (!mapping && !hasManifest) {
       mapping = {};
       for (const file of texts.keys()) {
         const m = file.match(/^ep(\d+)\.srt$/i);
@@ -171,21 +182,26 @@
         mapping[m[1]] = [{file}];
       }
     }
-    if (typeof mapping !== 'object' || Array.isArray(mapping)) throw Error('映射格式错误');
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) throw Error('映射格式错误：缺少有效的 episodes 表');
     const records = [], used = new Set(), ids = new Set();
     for (const [rawEp, entry] of Object.entries(mapping)) {
       const ep = epKey(rawEp), segs = Array.isArray(entry) ? entry : entry.segments;
       if (!/^\d+$/.test(ep) || ids.has(ep) || !Array.isArray(segs) || !segs.length || segs.length > 20) throw Error(`映射条目无效：${rawEp}`);
       ids.add(ep);
       const segments = segs.map(s => {
-        if (!s || !texts.has(s.file)) throw Error(`缺少字幕文件：${s?.file}`);
-        const segment = {file:s.file, content:texts.get(s.file), shift:s.shift??0, scale:s.scale??1, from:s.from??0, to:s.to??null};
+        const path = typeof s?.file === 'string' ? s.file.normalize('NFC') : '';
+        if (!path || !texts.has(path)) throw Error(`缺少字幕文件：${s?.file ?? '映射未指定文件'}${!folder && path.includes('/') ? '；分季版请使用「导入字幕文件夹」' : ''}`);
+        const segment = {file:s.file, content:texts.get(path), shift:s.shift??0, scale:s.scale??1, from:s.from??0, to:s.to??null};
         if (!segmentCues(segment).length) throw Error(`分段没有字幕：${s.file}`);
-        used.add(s.file); return segment;
+        used.add(path); return segment;
       });
       records.push({ep, segments, label: entry.label || '', testOnly:manifest?.testOnly === true, updatedAt:Date.now()});
     }
     if (!records.length) throw Error('没有可导入的字幕');
+    if (folder && used.size !== texts.size) {
+      const extra = [...texts.keys()].find(path => !used.has(path));
+      throw Error(`字幕与映射不是同一套，映射未引用：${extra}。未导入任何字幕。`);
+    }
     const old = await dbAction('readonly', store=>store.getAll());
     const replaced = old.filter(r=>ids.has(r.ep));
     if (replaced.length && !confirm(`将替换 ${replaced.length} 集已有外挂字幕。原始磁盘文件不变，继续？`)) return;
@@ -193,13 +209,17 @@
     await loadEpisode(true);
     if (panel) panel.querySelector('[data-import-status]').textContent = `已保存 ${records.length} 集（${used.size} 个 SRT）；${texts.size-used.size} 个未引用文件未导入。刷新、重开及切集均从本地字幕库读取。`;
   }
-  function chooseFiles(bindCurrent) {
+  function chooseFiles(bindCurrent, folder = false) {
     const input = el('input');
     input.type = 'file'; input.accept = bindCurrent ? '.srt' : '.srt,.json'; input.multiple = !bindCurrent;
+    if (folder) {
+      if (!('webkitdirectory' in input)) { report(Error('此浏览器不支持选择文件夹，请使用 Chrome。')); return; }
+      input.webkitdirectory = true;
+    }
     input.style.display = 'none';
     (document.fullscreenElement || document.body).append(input);
     input.addEventListener('change', async () => {
-      try { await importFiles([...input.files], bindCurrent); } catch(e) { report(e); }
+      try { await importFiles([...input.files], bindCurrent, folder); } catch(e) { report(e); }
       finally { input.remove(); }
     }, {once:true});
     input.addEventListener('cancel', ()=>input.remove(), {once:true}); input.click();
@@ -272,7 +292,7 @@
     const close=button('关闭',()=>{panel.remove();panel=null;}); close.style.float='right'; header.append(close); panel.append(header);
     statusBox=el('p'); statusBox.id='pony-ep-status'; panel.append(statusBox); say(status);
     const actions=el('div',undefined,{display:'flex',gap:'8px',flexWrap:'wrap',marginBottom:'8px'});
-    actions.append(button('导入整季 SRT＋映射',()=>chooseFiles(false)),button('绑定本集 SRT',()=>chooseFiles(true)),button('重新匹配',()=>loadEpisode(true)));
+    actions.append(button('导入字幕文件夹',()=>chooseFiles(false,true)),button('导入整季 SRT＋映射',()=>chooseFiles(false)),button('绑定本集 SRT',()=>chooseFiles(true)),button('重新匹配',()=>loadEpisode(true)));
     panel.append(actions);
     const result=el('p','按 ep ID 精确匹配；不猜 S01E01 的故事顺序。',{fontSize:'12px',color:'#b9c8d6'}); result.dataset.importStatus=''; panel.append(result);
     const number=(label,value,min,max,step,action)=>{
