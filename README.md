@@ -2,6 +2,8 @@
 
 想在 B 站看 *The Penguins of Madagascar*，只看英文字幕，不用每集手动选文件。这个项目把英文 SRT 按 **B 站原声版的剪辑和集序**整理好：第一季 26 集、第二季 39 集、第三季 15 集，共 80 集。在 Chrome 导入一次，切到下一集就会换上对应的英文字幕，不需要下载视频或更换播放器。
 
+播放器用的是基于 Tuu0617 的开源项目 [Pony Subtitle Overlay](https://greasyfork.org/zh-CN/scripts/586628-pony-subtitle-overlay) 修改的[本地脚本](pony-ep-overlay.user.js)。它把英文字幕叠加到 B 站播放器上；想只看英文时，打开「黑条遮挡原字幕」即可盖住画面底部的内嵌中文。关掉黑条，原来的中文还在，视频本身没有被修改。
+
 [打开 B 站播放示例](https://www.bilibili.com/bangumi/play/ep812404) · [查看三季中英文剧名对照](字幕/三季对应清单.md) · [查看播放器脚本](pony-ep-overlay.user.js)
 
 ## 第一次怎么用
